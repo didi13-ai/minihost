@@ -1,0 +1,295 @@
+# ============================================================
+# CLOUDHOST - Pipeline CI/CD GitHub Actions
+# Projet Universitaire L2 RSI
+# ============================================================
+#
+# SECRETS GitHub à configurer dans Settings > Secrets :
+#   AWS_ACCESS_KEY_ID     → Clé AWS Academy
+#   AWS_SECRET_ACCESS_KEY → Secret AWS Academy
+#   AWS_SESSION_TOKEN     → Token de session AWS Academy
+#   SSH_PRIVATE_KEY       → Contenu de la clé vockey.pem
+#   EC2_HOST              → IP publique EC2 (après Terraform)
+#
+# ============================================================
+
+name: CloudHost CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # Déclenchement manuel possible
+
+env:
+  AWS_REGION: us-east-1
+  NODE_VERSION: "20"
+
+jobs:
+
+  # ============================================================
+  # JOB 1 : Terraform — Provisionner l'infrastructure AWS
+  # ============================================================
+  terraform:
+    name: "☁️ Terraform — Infrastructure AWS"
+    runs-on: ubuntu-latest
+
+    outputs:
+      ec2_ip: ${{ steps.tf_output.outputs.public_ip }}
+
+    steps:
+      - name: "📥 Checkout du code"
+        uses: actions/checkout@v4
+
+      - name: "⚙️ Setup Terraform"
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.0"
+          terraform_wrapper: false
+
+      - name: "🔑 Configuration des credentials AWS"
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token:     ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: "🔧 Terraform Init"
+        working-directory: ./terraform
+        run: terraform init
+
+      - name: "📋 Terraform Plan"
+        working-directory: ./terraform
+        run: terraform plan -out=tfplan
+
+      - name: "🚀 Terraform Apply"
+        working-directory: ./terraform
+        run: terraform apply -auto-approve tfplan
+
+      - name: "📤 Récupération de l'IP publique EC2"
+        id: tf_output
+        working-directory: ./terraform
+        run: |
+          PUBLIC_IP=$(terraform output -raw public_ip)
+          echo "public_ip=$PUBLIC_IP" >> $GITHUB_OUTPUT
+          echo "✅ IP publique EC2 : $PUBLIC_IP"
+
+      - name: "💾 Sauvegarde du tfstate"
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-state
+          path: terraform/terraform.tfstate
+
+  # ============================================================
+  # JOB 2 : Setup Serveur — Installer les dépendances
+  # ============================================================
+  setup-server:
+    name: "🖥️ Setup Serveur Ubuntu"
+    runs-on: ubuntu-latest
+    needs: terraform
+
+    steps:
+      - name: "📥 Checkout du code"
+        uses: actions/checkout@v4
+
+      - name: "🔑 Configuration de la clé SSH"
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/vockey.pem
+          chmod 600 ~/.ssh/vockey.pem
+          ssh-keyscan -H ${{ needs.terraform.outputs.ec2_ip }} >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: "⏳ Attente de démarrage de l'instance EC2"
+        run: |
+          echo "Attente que l'instance EC2 soit prête..."
+          sleep 60
+          # Tenter la connexion SSH jusqu'à 10 fois
+          for i in $(seq 1 10); do
+            if ssh -i ~/.ssh/vockey.pem -o StrictHostKeyChecking=no ubuntu@${{ needs.terraform.outputs.ec2_ip }} "echo OK" 2>/dev/null; then
+              echo "✅ Instance EC2 accessible !"
+              break
+            fi
+            echo "Tentative $i/10... attente 20s"
+            sleep 20
+          done
+
+      - name: "📦 Installation des dépendances serveur"
+        run: |
+          ssh -i ~/.ssh/vockey.pem \
+              -o StrictHostKeyChecking=no \
+              ubuntu@${{ needs.terraform.outputs.ec2_ip }} << 'ENDSSH'
+            set -e
+            echo "=== Mise à jour du système ==="
+            sudo apt-get update -y
+
+            echo "=== Installation Node.js LTS ==="
+            curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash -
+            sudo apt-get install -y nodejs
+
+            echo "=== Installation PM2 ==="
+            sudo npm install -g pm2
+
+            echo "=== Installation Nginx ==="
+            sudo apt-get install -y nginx git
+
+            echo "=== Activation Nginx ==="
+            sudo systemctl enable nginx
+            sudo systemctl start nginx
+
+            echo "=== Création du répertoire app ==="
+            sudo mkdir -p /var/www/cloudhost
+            sudo chown -R ubuntu:ubuntu /var/www/cloudhost
+            sudo mkdir -p /var/www/cloudhost/backend/data
+
+            echo "✅ Serveur configuré : Node $(node -v) | npm $(npm -v) | PM2 $(pm2 -v)"
+          ENDSSH
+
+      - name: "⚙️ Configuration Nginx reverse proxy"
+        run: |
+          ssh -i ~/.ssh/vockey.pem \
+              -o StrictHostKeyChecking=no \
+              ubuntu@${{ needs.terraform.outputs.ec2_ip }} << 'ENDSSH'
+            # Configuration Nginx
+            sudo tee /etc/nginx/sites-available/cloudhost > /dev/null << 'NGINX'
+          server {
+              listen 80;
+              server_name _;
+
+              # Frontend React (fichiers statiques)
+              root /var/www/cloudhost/frontend;
+              index index.html;
+
+              # API Backend : proxy vers Node.js port 3001
+              location /api/ {
+                  proxy_pass         http://localhost:3001;
+                  proxy_http_version 1.1;
+                  proxy_set_header   Upgrade $http_upgrade;
+                  proxy_set_header   Connection 'upgrade';
+                  proxy_set_header   Host $host;
+                  proxy_set_header   X-Real-IP $remote_addr;
+                  proxy_cache_bypass $http_upgrade;
+              }
+
+              # SPA fallback : toutes les routes → index.html
+              location / {
+                  try_files $uri $uri/ /index.html;
+              }
+          }
+          NGINX
+
+            # Activation de la configuration
+            sudo ln -sf /etc/nginx/sites-available/cloudhost /etc/nginx/sites-enabled/
+            sudo rm -f /etc/nginx/sites-enabled/default
+            sudo nginx -t && sudo systemctl reload nginx
+            echo "✅ Nginx configuré et rechargé"
+          ENDSSH
+
+  # ============================================================
+  # JOB 3 : Déploiement — Build et lancement de l'application
+  # ============================================================
+  deploy:
+    name: "🚀 Déploiement Application"
+    runs-on: ubuntu-latest
+    needs: [terraform, setup-server]
+
+    steps:
+      - name: "📥 Checkout du code"
+        uses: actions/checkout@v4
+
+      - name: "⚙️ Setup Node.js ${{ env.NODE_VERSION }}"
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+          cache-dependency-path: frontend/package.json
+
+      - name: "📦 Installation dépendances Frontend"
+        working-directory: ./frontend
+        run: npm install
+
+      - name: "🏗️ Build React (Production)"
+        working-directory: ./frontend
+        run: npm run build
+        env:
+          NODE_ENV: production
+
+      - name: "🔑 Configuration SSH"
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/vockey.pem
+          chmod 600 ~/.ssh/vockey.pem
+          ssh-keyscan -H ${{ needs.terraform.outputs.ec2_ip }} >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: "📤 Déploiement du Frontend (fichiers statiques)"
+        run: |
+          # Créer le répertoire distant
+          ssh -i ~/.ssh/vockey.pem ubuntu@${{ needs.terraform.outputs.ec2_ip }} \
+            "sudo mkdir -p /var/www/cloudhost/frontend && sudo chown -R ubuntu:ubuntu /var/www/cloudhost"
+
+          # Copier les fichiers buildés
+          scp -i ~/.ssh/vockey.pem -r ./frontend/dist/* \
+            ubuntu@${{ needs.terraform.outputs.ec2_ip }}:/var/www/cloudhost/frontend/
+
+          echo "✅ Frontend déployé dans /var/www/cloudhost/frontend/"
+
+      - name: "📤 Déploiement du Backend"
+        run: |
+          # Copier les fichiers backend
+          scp -i ~/.ssh/vockey.pem -r ./backend/src ./backend/package.json \
+            ubuntu@${{ needs.terraform.outputs.ec2_ip }}:/var/www/cloudhost/backend/
+
+          echo "✅ Backend déployé dans /var/www/cloudhost/backend/"
+
+      - name: "⚙️ Installation dépendances Backend et lancement PM2"
+        run: |
+          ssh -i ~/.ssh/vockey.pem ubuntu@${{ needs.terraform.outputs.ec2_ip }} << 'ENDSSH'
+            set -e
+            cd /var/www/cloudhost/backend
+
+            # Créer le fichier .env
+            cat > .env << 'ENV'
+          PORT=3001
+          NODE_ENV=production
+          JWT_SECRET=cloudhost_super_secret_jwt_key_2024
+          ENV
+
+            # Créer le répertoire de la base de données
+            mkdir -p data
+
+            # Installer les dépendances npm
+            npm install --production
+
+            # Arrêter l'ancienne instance PM2 si elle existe
+            pm2 stop cloudhost-api 2>/dev/null || true
+            pm2 delete cloudhost-api 2>/dev/null || true
+
+            # Lancer l'API avec PM2
+            pm2 start src/index.js \
+              --name "cloudhost-api" \
+              --env production \
+              --log /var/log/pm2-cloudhost.log
+
+            # Sauvegarder la config PM2 pour redémarrage automatique
+            pm2 save
+            sudo env PATH=$PATH:/usr/bin pm2 startup systemd -u ubuntu --hp /home/ubuntu
+
+            echo "✅ API démarrée avec PM2"
+            pm2 status
+          ENDSSH
+
+      - name: "🔄 Rechargement Nginx"
+        run: |
+          ssh -i ~/.ssh/vockey.pem ubuntu@${{ needs.terraform.outputs.ec2_ip }} \
+            "sudo systemctl reload nginx && echo '✅ Nginx rechargé'"
+
+      - name: "🎉 Résumé du déploiement"
+        run: |
+          echo "=================================================="
+          echo "✅ DÉPLOIEMENT CLOUDHOST TERMINÉ AVEC SUCCÈS"
+          echo "=================================================="
+          echo ""
+          echo "🌍 Application : http://${{ needs.terraform.outputs.ec2_ip }}"
+          echo "📡 API         : http://${{ needs.terraform.outputs.ec2_ip }}/api/health"
+          echo "🖥️  SSH         : ssh -i vockey.pem ubuntu@${{ needs.terraform.outputs.ec2_ip }}"
+          echo ""
+          echo "🔐 Connexion démo : admin / admin123"
+          echo "=================================================="
