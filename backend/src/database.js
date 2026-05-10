@@ -1,79 +1,38 @@
-// ============================================================
-// CLOUDHOST - Configuration base de données SQLite
-// ============================================================
+const sqlite3 = require('sqlite3').verbose();
+const path = require('path');
+const bcrypt = require('bcryptjs');
 
-const Database = require("better-sqlite3");
-const path = require("path");
-const bcrypt = require("bcryptjs");
+const DB_PATH = path.join(__dirname, '../minihost.db');
+const db = new sqlite3.Database(DB_PATH);
 
-const DB_PATH = path.join(__dirname, "../../data/cloudhost.db");
+function initDatabase() {
+  db.serialize(() => {
+    db.run(`CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      password TEXT NOT NULL,
+      role TEXT DEFAULT 'user',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
 
-// Création et initialisation de la base de données
-const db = new Database(DB_PATH);
+    db.run(`CREATE TABLE IF NOT EXISTS sites (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      domain TEXT UNIQUE NOT NULL,
+      status TEXT DEFAULT 'stopped',
+      type TEXT DEFAULT 'static',
+      deployed_at DATETIME,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
 
-// Activation des foreign keys
-db.pragma("foreign_keys = ON");
+    const hashedPassword = bcrypt.hashSync('admin123', 10);
+    db.run(`INSERT OR IGNORE INTO users (username, email, password, role)
+      VALUES ('admin', 'admin@minihost.local', '${hashedPassword}', 'admin')`);
 
-// --- Création des tables ---
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    username  TEXT    NOT NULL UNIQUE,
-    email     TEXT    NOT NULL UNIQUE,
-    password  TEXT    NOT NULL,
-    role      TEXT    NOT NULL DEFAULT 'user',
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS sites (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id     INTEGER NOT NULL,
-    name        TEXT    NOT NULL,
-    domain      TEXT    NOT NULL UNIQUE,
-    status      TEXT    NOT NULL DEFAULT 'stopped',
-    technology  TEXT    NOT NULL DEFAULT 'static',
-    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
-    deployed_at DATETIME,
-    FOREIGN KEY (user_id) REFERENCES users(id)
-  );
-
-  CREATE TABLE IF NOT EXISTS deployments (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    site_id    INTEGER NOT NULL,
-    status     TEXT    NOT NULL DEFAULT 'pending',
-    message    TEXT,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (site_id) REFERENCES sites(id)
-  );
-`);
-
-// --- Données initiales (seed) ---
-const existingAdmin = db
-  .prepare("SELECT id FROM users WHERE username = ?")
-  .get("admin");
-
-if (!existingAdmin) {
-  const hashedPassword = bcrypt.hashSync("admin123", 10);
-
-  db.prepare(
-    "INSERT INTO users (username, email, password, role) VALUES (?, ?, ?, ?)"
-  ).run("admin", "admin@cloudhost.local", hashedPassword, "admin");
-
-  // Sites de démonstration
-  const adminUser = db
-    .prepare("SELECT id FROM users WHERE username = ?")
-    .get("admin");
-
-  const insertSite = db.prepare(
-    "INSERT INTO sites (user_id, name, domain, status, technology) VALUES (?, ?, ?, ?, ?)"
-  );
-
-  insertSite.run(adminUser.id, "Mon Portfolio", "portfolio.cloudhost.io", "running", "react");
-  insertSite.run(adminUser.id, "Blog Personnel", "blog.cloudhost.io", "running", "nodejs");
-  insertSite.run(adminUser.id, "API E-commerce", "api.cloudhost.io", "stopped", "nodejs");
-  insertSite.run(adminUser.id, "Landing Page", "promo.cloudhost.io", "running", "static");
-
-  console.log("✅ Base de données initialisée avec les données de démo");
+    console.log('✅ Database initialized');
+  });
 }
 
-module.exports = db;
+module.exports = { db, initDatabase };
